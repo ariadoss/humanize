@@ -28,7 +28,7 @@ setup() {
 @test "the closure is complete: every data file the scripts load is present" {
   for f in emdash_fix.py mla_format.py slop_report.py eq_bench_slop_index.py \
            construction_scanner.py ai_slop_wordlist.json ai_overused_research.json \
-           llm_slop.json eq_bench_slop_list.json eq_bench_slop_list_bigrams.json \
+           llm_slop.json cliche_signals.json eq_bench_slop_list.json eq_bench_slop_list_bigrams.json \
            eq_bench_slop_list_trigrams.json top2000_en.json \
            eq_bench_slop_phrase_prob_adjustments.json NOTICE.md; do
     [ -f "$TK/$f" ] || { echo "missing $f"; return 1; }
@@ -78,6 +78,46 @@ setup() {
 @test "slop_report flags a planted bigram" {
   run bash -c "python3 '$TK/slop_report.py' '$SAMPLE'"
   [[ "$output" == *"almost imperceptible"* ]] || false
+}
+
+@test "cliche signals: planted openers and collocations are reported with line numbers" {
+  printf 'The morning was ordinary.\nThe film tells the story of a man. It was a Tuesday.\nShe carried a testament to her grief.\n' > "$SAMPLE"
+  run python3 "$TK/slop_report.py" "$SAMPLE"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"CLICHÉ OPENERS / STOCK SENTENCES"*": 2"* ]] || false
+  [[ "$output" == *"L2: [tells the story of]"* ]] || false
+  [[ "$output" == *"L3: [a testament to]"* ]] || false
+  [[ "$output" != *"CLICHÉ THEME WORDS"* ]] || false
+}
+
+@test "cliche signals: plain prose reports none and adds no other output" {
+  printf 'Mama kept the radio on all night. The kettle ticked as it cooled.\n' > "$SAMPLE"
+  run python3 "$TK/slop_report.py" "$SAMPLE"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"CLICHÉ OPENERS / STOCK SENTENCES (tells the story of, in a world where…): none"* ]] || false
+  [[ "$output" == *"STOCK COLLOCATIONS (a testament to, thick with, the weight of…): none"* ]] || false
+  [[ "$output" != *"THEME WORDS"* ]] || false
+}
+
+@test "cliche signals: anchored patterns match only at a sentence start, curly apostrophes count" {
+  printf 'He said that it wasn'"'"'t just rain. It wasn’t just rain.\n' > "$SAMPLE"
+  run python3 "$TK/slop_report.py" "$SAMPLE"
+  [[ "$output" == *"CLICHÉ OPENERS"*": 1 "* ]] || false
+}
+
+@test "cliche signals: a missing cliche_signals.json degrades to none instead of failing" {
+  cp -R "$TK" "$BATS_TEST_TMPDIR/tkc" && rm "$BATS_TEST_TMPDIR/tkc/cliche_signals.json"
+  run python3 "$BATS_TEST_TMPDIR/tkc/slop_report.py" "$SAMPLE"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"CLICHÉ OPENERS"*": none"* ]] || false
+}
+
+@test "cliche signals: a malformed cliche_signals.json degrades to none instead of failing" {
+  cp -R "$TK" "$BATS_TEST_TMPDIR/tkm" && printf '{not json' > "$BATS_TEST_TMPDIR/tkm/cliche_signals.json"
+  printf 'The film tells the story of a man.\n' > "$SAMPLE"
+  run python3 "$BATS_TEST_TMPDIR/tkm/slop_report.py" "$SAMPLE"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"CLICHÉ OPENERS"*": none"* ]] || false
 }
 
 @test "rhetorical scaffolding reports scene openers, announced questions and filler" {
@@ -442,6 +482,20 @@ import runpy; runpy.run_path('emdash_fix.py', run_name='__main__')
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   run python3 -c 'import json,sys; r=json.loads(sys.argv[1]); t={f["type"] for f in r["flags"]}; print(r["way_x_count"], r["as_if_count"], "way_x_density" in t, "as_if_density" in t)' "$output"
   [ "$output" = "2 1 True True" ] || { echo "got: $output"; return 1; }
+}
+
+@test "construction_scanner counts the general writing constructions, with a negative case for each" {
+  printf 'Truth be told, it works. In conclusion, we won. Furthermore, it is cutting-edge. Hold on until then, like Farley. Here is the trailer itself, from HBO Max. He left, and she stayed, and nobody spoke. It is worth noting that the fact that it rained mattered.\n' > "$BATS_TEST_TMPDIR/gw.md"
+  run python3 "$TK/construction_scanner.py" "$BATS_TEST_TMPDIR/gw.md"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  run python3 -c 'import json,sys; r=json.loads(sys.argv[1]); print(r["stock_opener_count"], r["scaffolding_count"], r["brochure_word_count"], r["name_tag_count"], r["and_chain_count"], r["filler_count"])' "$output"
+  [ "$output" = "1 1 2 2 1 3" ] || { echo "got: $output"; return 1; }
+  # negatives: plain prose, a serial list, one ", and", and the same phrases inside dialogue
+  printf 'It works. We won. The tool is simple. Hold on until then. Here is the trailer. He bought milk, eggs, and bread. He left, and she stayed. She said, "Truth be told, furthermore, in conclusion, it is cutting-edge, from Paris, like Farley."\n' > "$BATS_TEST_TMPDIR/gn.md"
+  run python3 "$TK/construction_scanner.py" "$BATS_TEST_TMPDIR/gn.md"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  run python3 -c 'import json,sys; r=json.loads(sys.argv[1]); print(r["stock_opener_count"], r["scaffolding_count"], r["brochure_word_count"], r["name_tag_count"], r["and_chain_count"], r["filler_count"])' "$output"
+  [ "$output" = "0 0 0 0 0 0" ] || { echo "got: $output"; return 1; }
 }
 
 @test "cmudict is loaded once per process, and a failed load is not retried" {
@@ -1168,6 +1222,44 @@ T
   [ "$status" -eq 0 ]
 }
 
+# grows_linearly <function> <repeated unit> <repeats> [extra argument]
+# CPU time (not wall time, so a busy machine does not matter) for one line 12 times
+# as long: about 12x when linear and up to 144x when quadratic. The limit is between.
+grows_linearly() {
+  python3 - "$TK" "$@" <<'PY'
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import userfacing
+fn, unit, n, extra = getattr(userfacing, sys.argv[2]), sys.argv[3], int(sys.argv[4]), sys.argv[5:]
+def cost(repeats):
+    raw, best = unit * repeats, None
+    for _ in range(3):
+        start = time.process_time()
+        fn(raw, *extra)
+        took = time.process_time() - start
+        best = took if best is None else min(best, took)
+    return best
+small, big = cost(n), cost(12 * n)
+print("%.4fs then %.4fs: %.0fx" % (small, big, big / small))
+sys.exit(big > 30 * small)
+PY
+}
+
+@test "userfacing: finding strings on one long line takes time in step with its length" {
+  run grows_linearly _scan_strings 'var a="x y";' 2500 .js
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "userfacing: a long one-line component takes time in step with its length" {
+  run grows_linearly extract_jsx '<p title="Our plan is simple.">x</p>' 250
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "userfacing: a template full of tags takes time in step with its length" {
+  run grows_linearly _template_text '{{ x }} ' 2500
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
 @test "userfacing: a parenthesised multi-line prompt and a role/system message are not copy" {
   cd "$BATS_TEST_TMPDIR"
   cat > p.py <<'PY'
@@ -1694,4 +1786,46 @@ assert "tapestry" in ht.scan(open(sys.argv[2]).read())
 print("scan ok")' "$BATS_TEST_TMPDIR/site" "$SAMPLE"
   [ ! -e "$BATS_TEST_TMPDIR/pwned" ] || { echo "planted module ran"; return 1; }
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "signposting: pointer, placeholder-noun, announced-intent and flag shapes are review signals" {
+  python3 - "$TK" <<'PY'
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+from slop_report import signposting
+for text in [
+    "Costs vary. Here is the truth about hiring.",
+    "Here's what happened: the build failed.",
+    "The real problem is that teams skip it.",
+    "The catch here is simple. Salaries rise.",
+    "Let me explain why the build failed.",
+    "In this post, we will look at costs.",
+    "As mentioned above, costs vary.",
+    "It is worth noting that costs vary.",
+    "Honestly, it works.",
+    "Pro tip: write it down.",
+    "Think about it.",
+]:
+    assert signposting(text), text
+PY
+}
+
+@test "signposting: literal uses, quotes and plain claims are not flagged" {
+  python3 - "$TK" <<'PY'
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+from slop_report import signposting
+for text in [
+    "Here is a copper key.",
+    "The thing is missing from the drawer.",
+    "The key point of the lock is its pin.",
+    "I answered honestly and put the letter away.",
+    "According to GitHub, 70% of teams use pull requests.",
+    "He said, \"Here is the truth.\"",
+    "Argentina pays developers $63,163 a year on average.",
+]:
+    assert not signposting(text), text
+PY
 }
